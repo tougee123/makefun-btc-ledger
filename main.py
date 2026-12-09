@@ -21,18 +21,33 @@ DEFAULTS = {
     "ema_fast": 8,
     "ema_slow": 32,
     "roc_span": 16,
-    "roc_min": 0.008,
+    "roc_min": 0.012,
     "roc_strong": 0.016,
     "size_base": 20,
-    "size_strong": 40,
-    "stop": 0.012,
-    "trail": 0.010,
-    "trail_arm": 0.004,
-    "time_stop": 48,
-    "dd_kill": 0.012,
+    "size_strong": 50,
+    "size_very": 50,
+    "vol_size_cap": 0.004,
+    "vol_cap_size": 30,
+    "max_positions": 2,
+    "exposure_cap": 85,
+    "roc32_min": 0.014,
+    "roc32_very": 0.025,
+    "breadth_min": 2,
+    "slope_min": 0.0015,
+    "loss_streak_pause": 24,
+    "dd_pause": 0.02,
+    "dd_pause_steps": 48,
+    "lock_arm": 0.06,
+    "lock_keep": 0.6,
+    "stop": 0.016,
+    "trail": 0.025,
+    "trail_arm": 0.06,
+    "time_stop": 128,
+    "entry_mode": "trend",
+    "dd_kill": 0.015,
     "warmup": 40,
-    "cooldown": 6,
-    "max_entries": 10,
+    "cooldown": 8,
+    "max_entries": 16,
     "vol_max": 0.008,
     "no_entry_last": 14,
     "fallback_from_end": 48,
@@ -52,13 +67,14 @@ def value(q, p):
 
 
 class AssetState:
-    __slots__ = ("closes", "ema_f", "ema_s", "latest", "qty", "pending", "entry_price",
-                 "entry_step", "peak_close", "fallback")
+    __slots__ = ("closes", "ema_f", "ema_s", "ema_s_hist", "latest", "qty", "pending", "entry_price",
+                 "entry_step", "peak_close", "fallback", "below_slow")
 
     def __init__(self):
         self.closes = []
         self.ema_f = None
         self.ema_s = None
+        self.ema_s_hist = []
         self.latest = None
         self.qty = 0
         self.pending = None  # (side, amount, decided_t)
@@ -66,6 +82,7 @@ class AssetState:
         self.entry_step = None
         self.peak_close = None
         self.fallback = False
+        self.below_slow = 0
 
 
 class Bot:
@@ -85,6 +102,8 @@ class Bot:
         self.trades = 0
         self.entries = 0
         self.cooldown_until = -1
+        self.pause_until = -1
+        self.loss_streak = 0
         self.holding = None  # asset name with an open position
 
     # -- ledger -------------------------------------------------------------
@@ -148,14 +167,17 @@ class Bot:
         return math.sqrt(sum((r - m) ** 2 for r in rets) / len(rets))
 
     def _strongest(self):
-        best, best_roc = None, None
+        """Rank by volatility-adjusted momentum so a noisy asset does not win on raw ROC alone."""
+        best, best_score = None, None
         for name, st in self.assets.items():
             r = self._roc(st, self.p["roc_span"])
             if r is None:
                 continue
-            if best_roc is None or r > best_roc:
-                best, best_roc = name, r
-        return best, best_roc
+            vol = self._vol(st)
+            score = r / vol if vol else r
+            if best_score is None or score > best_score:
+                best, best_score = name, score
+        return best, best_score
 
     # -- decision -----------------------------------------------------------
     def decide(self, asset, t, open_, high, low, close):
@@ -175,6 +197,9 @@ class Bot:
             del st.closes[:-400]
         st.ema_f = c if st.ema_f is None else st.ema_f + self.kf * (c - st.ema_f)
         st.ema_s = c if st.ema_s is None else st.ema_s + self.ks * (c - st.ema_s)
+        st.ema_s_hist.append(st.ema_s)
+        if len(st.ema_s_hist) > 200:
+            del st.ema_s_hist[:-200]
         if st.qty > 0 and (st.peak_close is None or close > st.peak_close):
             st.peak_close = close
 
@@ -182,6 +207,8 @@ class Bot:
         if e > self.peak_equity:
             self.peak_equity = e
         dd = 1.0 - e / self.peak_equity if self.peak_equity > 0 else 0.0
+        if dd >= self.p["dd_kill"] and self.step + self.p["dd_pause_steps"] > self.pause_until:
+            self.pause_until = self.step + self.p["dd_pause_steps"]
 
         total = self.p["total_steps"]
         # Force-exit near the end so the final liquidation is on our terms.
@@ -189,7 +216,10 @@ class Bot:
             return self._sell(st, asset, t, 100)
         if st.qty > 0:
             return self._exit_check(st, asset, t, c, dd)
-        if st.pending is not None or self.holding is not None:
+        if st.pending is not None:
+            return HOLD
+        open_positions = sum(1 for s in self.assets.values() if s.qty > 0 or (s.pending and s.pending[0] == "buy"))
+        if open_positions >= self.p["max_positions"]:
             return HOLD
         return self._entry_check(st, asset, t, c)
 
@@ -215,14 +245,20 @@ class Bot:
         peak_ret = st.peak_close / st.entry_price - 1.0
         held = self.step - st.entry_step
         roc4 = self._roc(st, 4)
-        trend_break = st.ema_f is not None and c < st.ema_f and (roc4 is None or roc4 < 0)
+        st.below_slow = st.below_slow + 1 if c < st.ema_s * 0.997 else 0
+        trend_break = held >= 2 and (st.ema_f < st.ema_s or st.below_slow >= 3)
         if (
             ret <= -stop
             or (peak_ret >= p["trail_arm"] and peak_ret - ret >= trail)
+            or (peak_ret >= p["lock_arm"] and ret <= peak_ret * p["lock_keep"])
             or trend_break
-            or (held >= time_stop and ret < 0.01)
-            or dd >= p["dd_kill"]
+            or (held >= time_stop and ret < 0.005)
+            or (dd >= p["dd_kill"] and ret < 0)
         ):
+            self.loss_streak = self.loss_streak + 1 if ret < 0 else 0
+            if self.loss_streak >= 2:
+                self.cooldown_until = max(self.cooldown_until, self.step + p["loss_streak_pause"])
+                self.loss_streak = 0
             return self._sell(st, asset, t, 100)
         return HOLD
 
@@ -233,6 +269,8 @@ class Bot:
             return HOLD
         if self.step < self.cooldown_until or self.entries >= p["max_entries"]:
             return HOLD
+        if self.step < self.pause_until and not (self.trades == 0 and self.step >= total - p["fallback_from_end"]):
+            return HOLD
         if st.ema_f is None or st.ema_s is None:
             return HOLD
         roc = self._roc(st, p["roc_span"])
@@ -240,16 +278,31 @@ class Bot:
             return HOLD
         strongest, _ = self._strongest()
         fallback = self.trades == 0 and self.step >= total - p["fallback_from_end"]
+        roc32 = self._roc(st, 32)
+        breadth = sum(
+            1 for s in self.assets.values()
+            if s.ema_f is not None and s.ema_s is not None and s.ema_f > s.ema_s
+            and (self._roc(s, p["roc_span"]) or 0) > 0
+        )
         if not fallback:
-            if asset != strongest:
-                return HOLD
-            recent_high = max(st.closes[-16:])
             vol = self._vol(st)
+            if p["entry_mode"] == "breakout":
+                recent_high = max(st.closes[-16:])
+                setup = c >= recent_high * 0.999
+            else:
+                roc4 = self._roc(st, 4)
+                setup = c > st.ema_f and roc4 is not None and roc4 > 0
+            slope = None
+            if len(st.ema_s_hist) > 32:
+                slope = st.ema_s / st.ema_s_hist[-33] - 1.0
             if not (
-                st.ema_f > st.ema_s
-                and c > st.ema_s
+                st.ema_f > st.ema_s * 1.0008
+                and c > st.ema_s * 1.001
                 and roc >= p["roc_min"]
-                and c >= recent_high * 0.999
+                and (roc32 is None or roc32 >= p["roc32_min"])
+                and (slope is None or slope >= p["slope_min"])
+                and breadth >= p["breadth_min"]
+                and setup
                 and (vol is None or vol <= p["vol_max"])
             ):
                 return HOLD
@@ -260,10 +313,23 @@ class Bot:
             desperate = self.step >= total - 20
             if not desperate and not (roc > -0.003 and c > st.ema_s * 0.995):
                 return HOLD
-        size = p["size_strong"] if (not fallback and roc >= p["roc_strong"]) else p["size_base"]
+        if fallback:
+            size = p["size_base"]
+        elif roc32 is not None and roc32 >= p["roc32_very"]:
+            size = p["size_very"]
+        elif roc >= p["roc_strong"]:
+            size = p["size_strong"]
+        else:
+            size = p["size_base"]
+        vol_now = self._vol(st)
+        if vol_now is not None and vol_now > p["vol_size_cap"]:
+            size = min(size, p["vol_cap_size"])
         e = self.equity()
         spend = e * size // 100
         waiting = sum(s.pending[1] for s in self.assets.values() if s.pending and s.pending[0] == "buy")
+        exposure = sum(value(s.qty, s.latest) for s in self.assets.values() if s.qty > 0 and s.latest)
+        if e > 0 and (exposure + waiting + spend) * 100 > e * p["exposure_cap"]:
+            return HOLD
         if spend > self.btc - waiting or spend <= 0:
             return HOLD
         st.pending = ("buy", spend, t)

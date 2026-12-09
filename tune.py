@@ -32,10 +32,11 @@ if __name__ == "__main__":
     show("defaults", {})
     if len(sys.argv) > 1 and sys.argv[1] == "sweep":
         grid = {
-            "roc_min": [0.004, 0.008, 0.012],
-            "stop": [0.008, 0.012, 0.02],
-            "trail": [0.006, 0.010, 0.015],
-            "size_strong": [20, 40, 60],
+            "max_positions": [1, 2],
+            "ema_fast": [6, 8],
+            "size_base": [20, 30],
+            "stop": [0.016, 0.024],
+            "roc32_min": [0.006, 0.01],
         }
         keys = list(grid)
         rows = []
@@ -47,7 +48,7 @@ if __name__ == "__main__":
             worst = min(s_h1["score"], s_h2["score"]) / 1e12
             rows.append((worst, s_full["score"] / 1e12, s_h1["score"] / 1e12, s_h2["score"] / 1e12,
                          s_full["trades"], params))
-        rows.sort(reverse=True)
+        rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
         print("\nranked by worst-half score (robustness first):")
         for worst, full, h1, h2, trades, params in rows[:15]:
             print(f"  worst={worst:.4f} full={full:.4f} H1={h1:.4f} H2={h2:.4f} trades={trades} {params}")
